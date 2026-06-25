@@ -1,0 +1,248 @@
+zabbix_export:
+  version: '7.4'
+  template_groups:
+    - uuid: 36bff6c29af64692839d077febfc7079
+      name: 'Templates/Network devices'
+  templates:
+    - uuid: 7b8d4d21a3424452bfe2b95f42bbd0b2
+      template: 'Template Omada Native API'
+      name: 'Template Omada Native API'
+      description: |
+        Template  baseado na API do omada controller.
+        Monitoramento: IP, modelo, status, versao de firmware e uptime.
+        
+        Monitoramento Omada controller APs e Switchs
+        Versão: 1.0.0 (2026-06-12)
+        Desenvolvido por: Daniel Barcelini (Apoio: Gemini) 
+      groups:
+        - name: 'Templates/Network devices'
+      items:
+        # --- ITEM MESTRE INTELIGENTE (TENTA USAR O TOKEN EXISTENTE, SE FALHAR RENOVA) ---
+        - uuid: 8a4b2c1d3e4f4a5b9c8d7e6f5a4b3c2d
+          name: 'Omada: Dados dos Dispositivos'
+          type: SCRIPT
+          key: omada.get.devices
+          delay: '1m'
+          value_type: TEXT
+          params: |
+            try {
+                // Puxa o último token armazenado na macro do host de forma estática
+                var token = '{$OMADA.TOKEN}';
+                var data_res = "";
+                var login_necessario = false;
+
+                var req_data = new HttpRequest();
+                req_data.addHeader('Content-Type: application/json');
+                req_data.addHeader('Authorization: AccessToken=' + token);
+
+                // Tenta buscar os dados direto para economizar processamento
+                data_res = req_data.get('{$OMADA.URL}/openapi/v1/{$OMADA.CONTROLLER.ID}/sites/{$OMADA.SITE.ID}/devices?page=1&pageSize=1000');
+                var check_json = JSON.parse(data_res);
+
+                // Se o código for -44112 ou similar (Token Expirado / Inválido), ativa o gatilho de login
+                if (check_json.errorCode === -44112 || check_json.errorCode === 401 || check_json.errorCode === -1) {
+                    login_necessario = true;
+                }
+
+                // Se o token falhou ou está em branco, faz o fluxo de autenticação
+                if (login_necessario || token === "MUDE_O_TOKEN" || token === "") {
+                    var req_auth = new HttpRequest();
+                    req_auth.addHeader('Content-Type: application/json');
+                    
+                    var auth_body = {
+                        omadacId: '{$OMADA.CONTROLLER.ID}',
+                        client_id: '{$OMADA.CLIENT.ID}',
+                        client_secret: '{$OMADA.CLIENT.SECRET}'
+                    };
+                    
+                    var auth_res = req_auth.post('{$OMADA.URL}/openapi/authorize/token?grant_type=client_credentials', JSON.stringify(auth_body));
+                    var auth_json = JSON.parse(auth_res);
+                    
+                    if (auth_json.errorCode !== 0) {
+                        throw "Falha na autenticação Omada: " + auth_json.msg;
+                    }
+                    
+                    token = auth_json.result.accessToken;
+
+                    // Refaz a busca com o token novinho em folha
+                    var req_data_retry = new HttpRequest();
+                    req_data_retry.addHeader('Content-Type: application/json');
+                    req_data_retry.addHeader('Authorization: AccessToken=' + token);
+                    data_res = req_data_retry.get('{$OMADA.URL}/openapi/v1/{$OMADA.CONTROLLER.ID}/sites/{$OMADA.SITE.ID}/devices?page=1&pageSize=1000');
+                }
+
+                return data_res;
+                
+            } catch (error) {
+                Zabbix.log(3, 'Erro de coleta Omada API: ' + error);
+                return JSON.stringify({"errorCode": -1, "msg": error.toString(), "result": {"data": []}});
+            }
+
+        # --- ITEM DEPENDENTE: AP TOTAL ---
+        - uuid: d3f5e2a1b4c643788a9b0c1d2e3f4a5b
+          name: 'AP Total'
+          type: DEPENDENT
+          key: omada.ap.total
+          delay: '0'
+          history: '7d'
+          value_type: UNSIGNED
+          master_item:
+            key: omada.get.devices
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - "$.result.data[?(@.type == 'ap')].length()"
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+
+        # --- ITEM DEPENDENTE: SWITCH TOTAL ---
+        - uuid: b1c2d3e4f5a64b789c0d1e2f3a4b5c6d
+          name: 'Total Switch'
+          type: DEPENDENT
+          key: omada.switch.total
+          delay: '0'
+          history: '7d'
+          value_type: UNSIGNED
+          master_item:
+            key: omada.get.devices
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - "$.result.data[?(@.type == 'switch')].length()"
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+
+      # --- DESCOBERTA AUTOMÁTICA (LLD) ---
+      discovery_rules:
+        - uuid: e2f3a4b5c6d74e898a9b0c1d2e3f4a5b
+          name: 'Discovery Omada Devices'
+          type: DEPENDENT
+          key: omada.discovery
+          delay: '0'
+          lifetime: "7d"
+          master_item:
+            key: omada.get.devices
+          lld_macro_paths:
+            - lld_macro: '{#NAME}'
+              path: '$.name'
+            - lld_macro: '{#IP}'
+              path: '$.ip'
+            - lld_macro: '{#TYPE}'
+              path: '$.type'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - "$.result.data"
+          
+          item_prototypes:
+            # PROTÓTIPO 1: Firmware
+            - uuid: f1a2b3c4d5e64f788a9b0c1d2e3f4a5b
+              name: ' {#NAME} Firmware'
+              type: DEPENDENT
+              key: "omada.device.firmware[{#NAME}]"
+              delay: '0'
+              value_type: TEXT
+              master_item:
+                key: omada.get.devices
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - "$.result.data[?(@.name == '{#NAME}')].firmwareVersion.first()"
+
+            # PROTÓTIPO 2: IP
+            - uuid: a1b2c3d4e5f64a789b0c1d2e3f4a5b6c
+              name: '{#NAME} IP'
+              type: DEPENDENT
+              key: "omada.device.ip[{#NAME}]"
+              delay: '0'
+              value_type: TEXT
+              master_item:
+                key: omada.get.devices
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - "$.result.data[?(@.name == '{#NAME}')].ip.first()"
+
+            # PROTÓTIPO 3: Model
+            - uuid: c1d2e3f4a5b64c788d9e0f1a2b3c4d5e
+              name: '{#NAME} Model'
+              type: DEPENDENT
+              key: "omada.device.model[{#NAME}]"
+              delay: '0'
+              value_type: TEXT
+              master_item:
+                key: omada.get.devices
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - "$.result.data[?(@.name == '{#NAME}')].model.first()"
+
+            # PROTÓTIPO 4: Status
+            - uuid: d1e2f3a4b5c64d789e0f1a2b3c4d5e6f
+              name: '{#NAME} Status'
+              type: DEPENDENT
+              key: "omada.device.status[{#NAME}]"
+              delay: '0'
+              value_type: UNSIGNED
+              master_item:
+                key: omada.get.devices
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - "$.result.data[?(@.name == '{#NAME}')].status.first()"
+              trigger_prototypes:
+                - uuid: e1f2a3b4c5d64e788f9a0b1c2d3e4f5a
+                  expression: 'last(/Template Omada Native API/omada.device.status[{#NAME}])<>1'
+                  name: '{#NAME} Status Down!'
+                  priority: HIGH
+
+            # PROTÓTIPO 5: Uptime
+            - uuid: f2a3b4c5d6e74f8a9b0c1d2e3f4a5b6c
+              name: '{#NAME} Uptime'
+              type: DEPENDENT
+              key: "omada.device.uptime[{#NAME}]"
+              delay: '0'
+              value_type: UNSIGNED
+              units: s
+              master_item:
+                key: omada.get.devices
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - "$.result.data[?(@.name == '{#NAME}')].uptime.first()"
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var str = value.toString();
+                      var totalSeconds = 0;
+                      
+                      var daysMatch = str.match(/(\d+)\s*day/);
+                      var hoursMatch = str.match(/(\d+)\s*h/);
+                      var minsMatch = str.match(/(\d+)\s*m/);
+                      var secsMatch = str.match(/(\d+)\s*s/);
+                      
+                      if (daysMatch)  totalSeconds += parseInt(daysMatch[1]) * 86400;
+                      if (hoursMatch) totalSeconds += parseInt(hoursMatch[1]) * 3600;
+                      if (minsMatch)  totalSeconds += parseInt(minsMatch[1]) * 60;
+                      if (secsMatch)  totalSeconds += parseInt(secsMatch[1]);
+                      
+                      return totalSeconds;
+              trigger_prototypes:
+                - uuid: a3b4c5d6e7f84a9b8c0d1e2f3a4b5c6d
+                  expression: 'last(/Template Omada Native API/omada.device.uptime[{#NAME}])<600'
+                  name: '{#NAME} reiniciou! Uptime menor que 10min'
+                  priority: AVERAGE
+
+      macros:
+        - macro: "{$OMADA.URL}"
+          value: "https://omada.com.br:8043"
+        - macro: "{$OMADA.CLIENT.ID}"
+          value: "clientIDgeardonoomadaserver3455598e2cdb48bef1289"
+        - macro: "{$OMADA.CLIENT.SECRET}"
+          value: "senhadoclientIDgeradonoomadaserverba419a6d7e90c"
+        - macro: "{$OMADA.CONTROLLER.ID}"
+          value: "aaaaaacdbc2f2f04f8454bf1697fdf09"
+        - macro: "{$OMADA.SITE.ID}"
+          value: "aaaaaa858f2d062e4d703a2d"
+        - macro: "{$OMADA.TOKEN}"
+          value: "" # Deixe em branco, o script vai ignorar e logar na primeira execução
